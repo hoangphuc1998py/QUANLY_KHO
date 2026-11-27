@@ -1079,11 +1079,16 @@ function renderInventoryReport(movements, fromDate, contractFilter, detailView) 
     product.hasOpeningBalance = product.openingQty !== 0
   }
 
-  const productRows = [...products.values()].sort((left, right) =>
-    left.warehouseCode.localeCompare(right.warehouseCode, 'vi', { numeric: true }) ||
-    left.itemCode.localeCompare(right.itemCode, 'vi', { numeric: true }) ||
-    left.color.localeCompare(right.color, 'vi', { numeric: true })
-  )
+  const hasDateFilter = Boolean(fromDate || toDate)
+  const productRows = [...products.values()]
+    // Earlier movements are included by the API to calculate opening balances.
+    // Hide products that have no movement inside the selected period.
+    .filter(product => !hasDateFilter || product.periodMovements.length > 0)
+    .sort((left, right) =>
+      left.warehouseCode.localeCompare(right.warehouseCode, 'vi', { numeric: true }) ||
+      left.itemCode.localeCompare(right.itemCode, 'vi', { numeric: true }) ||
+      left.color.localeCompare(right.color, 'vi', { numeric: true })
+    )
   const summaryBody = document.querySelector(
     '#reportResults .inventory-table .inventory-ledger tbody'
   )
@@ -1116,10 +1121,10 @@ function renderInventoryReport(movements, fromDate, contractFilter, detailView) 
   addReportRow(
     detailBody,
     [
-      {
-        value: `Số hợp đồng: ${contractFilter || 'Tất cả hợp đồng'}`,
-        colSpan: 10,
-      },
+      // {
+      //   value: `Số hợp đồng: ${contractFilter || 'Tất cả hợp đồng'}`,
+      //   colSpan: 10,
+      // },
     ],
     'contract-row'
   )
@@ -1308,7 +1313,7 @@ async function showInventoryReport(detail = false) {
     if (!response.ok || !result.success)
       throw new Error(result.error || 'Không tải được dữ liệu báo cáo.')
    const movements = result.data.movements || []
-    renderInventoryReport(movements, from, contract, detail)
+    renderInventoryReport(movements, from, to, contract, detail)
   } catch (error) {
     notify(apiErrorMessage(error, 'Không tải được dữ liệu báo cáo.'))
     return false
@@ -1476,50 +1481,63 @@ document.querySelector('#exportInventoryCsv').addEventListener('click', () => {
       () => `${parent} - ${subheaders[subheaderIndex++].innerText.trim()}`
     )
   })
-  const rows = [headers]
-  ;[...table.tBodies[0].rows].forEach(row => {
-    const values = [...row.cells].flatMap(cell => [
-      cell.innerText.trim(),
-      ...Array(Math.max(0, cell.colSpan - 1)).fill(''),
-    ])
-    rows.push(values)
-  })
-  const columnCount = Math.max(...rows.map(row => row.length))
-  const columnWidths = Array.from({ length: columnCount }, (_, columnIndex) =>
-    Math.max(
-      8,
-      ...rows.map(row => String(row[columnIndex] ?? '').length + 2)
+  const numberColumns = new Set(
+    headers.flatMap((header, index) =>
+      /^(Tồn đầu kỳ|Nhập trong kỳ|Xuất trong kỳ|Tồn cuối kỳ) - (Số lượng|Đơn giá|Thành tiền)$/.test(header)
+        ? [index]
+        : []
     )
   )
-  const escapeHtml = value =>
-    String(value ?? '')
-      .replaceAll('&', '&amp;')
-      .replaceAll('<', '&lt;')
-      .replaceAll('>', '&gt;')
-      .replaceAll('"', '&quot;')
-  const renderRow = (values, tag) =>
-    `<tr>${Array.from({ length: columnCount }, (_, index) =>
-      `<${tag}>${escapeHtml(values[index] ?? '')}</${tag}>`
-    ).join('')}</tr>`
-  const excelHtml = `<!doctype html><html><head><meta charset="utf-8"><style>
-    table{border-collapse:collapse;table-layout:auto;mso-width-source:auto}
-    th,td{border:1px solid #777;text-align:center;vertical-align:middle;white-space:nowrap;padding:4px 6px;mso-number-format:"\\@"}
-    th{font-weight:bold;background:#eaf0f8}
-  </style></head><body><table><colgroup>${columnWidths
-    .map(width => `<col style="width:${width}ch;mso-width-alt:${width * 256}">`)
-    .join('')}</colgroup><thead>${renderRow(rows[0], 'th')}</thead><tbody>${rows
-    .slice(1)
-    .map(row => renderRow(row, 'td'))
-    .join('')}</tbody></table></body></html>`
-  const link = document.createElement('a')
-  link.href = URL.createObjectURL(
-    new Blob([`\uFEFF${excelHtml}`], {
-      type: 'application/vnd.ms-excel;charset=utf-8',
+  const parseReportNumber = value => {
+    const text = String(value ?? '').trim()
+    const isNegative = /^\(.*\)$/.test(text)
+    const normalized = text.replace(/[()]/g, '').replace(/[.\s]/g, '').replace(',', '.')
+    const number = Number(normalized)
+    return normalized && Number.isFinite(number)
+      ? isNegative ? -number : number
+      : value
+  }
+  const data = [headers]
+  const merges = []
+  ;[...table.tBodies[0].rows].forEach((row, rowIndex) => {
+    const values = Array(headers.length).fill('')
+    let columnIndex = 0
+    ;[...row.cells].forEach(cell => {
+      while (columnIndex < values.length && values[columnIndex] !== '') columnIndex += 1
+      const span = Math.max(1, cell.colSpan || 1)
+      const value = cell.innerText.trim()
+      values[columnIndex] = numberColumns.has(columnIndex)
+        ? parseReportNumber(value)
+        : value
+      if (span > 1)
+        merges.push({
+          s: { r: rowIndex + 1, c: columnIndex },
+          e: { r: rowIndex + 1, c: Math.min(headers.length - 1, columnIndex + span - 1) },
+        })
+      columnIndex += span
     })
-  )
-  link.download = 'bao-cao-nhap-xuat-ton.xls'
-  link.click()
-  setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+    data.push(values)
+  })
+  const worksheet = XLSX.utils.aoa_to_sheet(data)
+  numberColumns.forEach(columnIndex => {
+    for (let rowIndex = 1; rowIndex < data.length; rowIndex += 1) {
+      const address = XLSX.utils.encode_cell({ r: rowIndex, c: columnIndex })
+      const cell = worksheet[address]
+      if (cell && typeof cell.v === 'number') cell.z = '#,##0.##'
+    }
+  })
+  worksheet['!merges'] = merges
+  worksheet['!cols'] = headers.map((header, index) => {
+    const contentWidth = data.reduce(
+      (width, row) => Math.max(width, String(row[index] ?? '').length + 2),
+      0
+    )
+    return { wch: Math.max(12, Math.min(36, Math.max(header.length + 2, contentWidth))) }
+  })
+  worksheet['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: data.length - 1, c: headers.length - 1 } }) }
+  const workbook = XLSX.utils.book_new()
+  XLSX.utils.book_append_sheet(workbook, worksheet, 'Bao cao ton kho')
+  XLSX.writeFile(workbook, 'bao-cao-nhap-xuat-ton.xlsx')
 })
 
 function cellValue(row, index) {
@@ -1735,7 +1753,8 @@ function prepareVoucherPrint() {
   amountWords.parentElement.hidden = true
 }
 
-document.querySelector('#exportVoucherExcel').addEventListener('click', () => {
+document.querySelector('#exportVoucherExcel').addEventListener('click', async () => {
+  try {
   const isIssue = document.querySelector('#generalPage').dataset.documentType === 'out'
   const currency = currencySelect.value || 'VND'
   const voucherDate = document.querySelector('#voucherDate').value
@@ -1750,6 +1769,25 @@ document.querySelector('#exportVoucherExcel').addEventListener('click', () => {
     .map(row => row.cells[column]?.textContent.trim())
     .filter(Boolean))].join(', ')
   const value = id => document.getElementById(id)?.value?.trim() || ''
+  const parseVoucherExportNumber = input => {
+    const text = String(input ?? '').trim().replace(/[\s\u00a0\u202f]/g, '')
+    if (!text) return 0
+    const negative = /^\(.*\)$/.test(text)
+    const unsigned = text.replace(/[()]/g, '')
+    let normalized = unsigned
+    if (unsigned.includes(',') && unsigned.includes('.')) {
+      normalized = unsigned.lastIndexOf(',') > unsigned.lastIndexOf('.')
+        ? unsigned.replaceAll('.', '').replace(',', '.')
+        : unsigned.replaceAll(',', '')
+    } else if (unsigned.includes(',')) {
+      normalized = unsigned.replace(',', '.')
+    } else if (/^[-+]?\d{1,3}(\.\d{3})+$/.test(unsigned)) {
+      normalized = unsigned.replaceAll('.', '')
+    }
+    const number = Number(normalized)
+    if (!Number.isFinite(number)) return 0
+    return negative ? -number : number
+  }
   const escapeHtml = text => String(text ?? '')
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
@@ -1826,7 +1864,7 @@ document.querySelector('#exportVoucherExcel').addEventListener('click', () => {
   const partnerLabel = isIssue ? 'Họ tên người nhận hàng:' : 'Họ tên người giao hàng:'
   const warehouseLabel = isIssue ? 'Xuất tại kho:' : 'Nhập tại kho:'
   const siteAddress = warehouseSites.find(site => site.siteCode.toLocaleUpperCase('vi') === document.querySelector('#warehousePicker').value.toLocaleUpperCase('vi'))?.address || ''
-  const excelColumnWidths = [60, 290, 38, 55, 83, 83, 105, 155]
+  const excelColumnWidths = [56, 336, 154, 84, 91, 91, 126, 154]
   const signatureWidth = excelColumnWidths.reduce((sum, width) => sum + width, 0)
   const signatureBaseWidth = Math.floor(signatureWidth / 6)
   const signatureWidths = Array.from({ length: 6 }, (_, index) =>
@@ -1860,7 +1898,7 @@ document.querySelector('#exportVoucherExcel').addEventListener('click', () => {
     `<tr class="total">${cell('')}${cell('Tổng thanh toán', { colSpan: 6, className: 'left strong' })}${cell(totalText, { className: 'right strong' })}</tr>`,
     `<tr class="amount-words">${cell(`Tổng số tiền (viết bằng chữ): ${amountWords}`, { colSpan: 8, className: 'left strong' })}</tr>`,
     `<tr class="signed-date">${cell(printVoucherDate(voucherDate, true), { colSpan: 8, className: 'right' })}</tr>`,
-    `<tr class="signatures"><td colspan="8"><table class="signature-table" width="${signatureWidth}" style="width:${signatureWidth}px;table-layout:fixed">${signatureCols}<tbody><tr>${['Người lập phiếu', 'Người giao hàng', 'Thủ kho', 'Phụ trách bộ phận', 'Kế toán trưởng', 'Thủ trưởng đơn vị'].map((text, index) => signatureCell(text, index, 'strong')).join('')}</tr></tbody></table></td></tr>`,
+    `<tr class="signatures"><td colspan="8"><table class="signature-table" width="${signatureWidth}" style="width:${signatureWidth}px;table-layout:fixed">${signatureCols}<tbody><tr>${['Người lập phiếu', isIssue ? 'Người nhận hàng' : 'Người giao hàng', 'Thủ kho', 'Phụ trách bộ phận', 'Kế toán trưởng', 'Thủ trưởng đơn vị'].map((text, index) => signatureCell(text, index, 'strong')).join('')}</tr></tbody></table></td></tr>`,
     `<tr class="signatures"><td colspan="8"><table class="signature-table" width="${signatureWidth}" style="width:${signatureWidth}px;table-layout:fixed">${signatureCols}<tbody><tr>${Array.from({ length: 6 }, (_, index) => signatureCell('(Ký, họ tên)', index, 'italic')).join('')}</tr></tbody></table></td></tr>`,
   ].join('')
   const html = `<!doctype html><html lang="vi"><head><meta charset="utf-8"><style>
@@ -1883,13 +1921,126 @@ document.querySelector('#exportVoucherExcel').addEventListener('click', () => {
     .signature-table td{height:24px;border:0;padding:2px 0;text-align:center}
     .signatures:last-child .signature-table td{height:30px;vertical-align:top}
   </style></head><body><div class="Section1"><table><colgroup>${excelColumnWidths.map(width => `<col width="${width}" style="width:${width}px">`).join('')}</colgroup><tbody>${rowsHtml}</tbody></table></div></body></html>`
-  const blob = new Blob([`\uFEFF${html}`], { type: 'application/vnd.ms-excel;charset=utf-8' })
-  const link = document.createElement('a')
-  link.href = URL.createObjectURL(blob)
+  const exportContainer = document.createElement('div')
+  exportContainer.innerHTML = html
+  const exportTable = exportContainer.querySelector('.Section1 > table')
+  const workbook = new ExcelJS.Workbook()
+  workbook.creator = 'Quản lý kho'
+  const worksheet = workbook.addWorksheet(isIssue ? 'Phiếu xuất kho' : 'Phiếu nhập kho', {
+    pageSetup: {
+      paperSize: 9,
+      orientation: 'landscape',
+      fitToPage: true,
+      fitToWidth: 1,
+      fitToHeight: 0,
+      margins: { left: 0.25, right: 0.25, top: 0.35, bottom: 0.35, header: 0.15, footer: 0.15 },
+    },
+    views: [{ showGridLines: true }],
+  })
+  worksheet.columns = [8, 48, 22, 12, 13, 13, 18, 22].map(width => ({ width }))
+  const sourceRows = [...exportTable.tBodies[0].rows]
+  const occupiedThrough = Array(8).fill(0)
+  sourceRows.forEach((sourceRow, sourceIndex) => {
+    const rowNumber = sourceIndex + 1
+    const row = worksheet.getRow(rowNumber)
+    row.height = sourceRow.classList.contains('table-head') ? 34 : 22
+    if (sourceRow.classList.contains('signatures')) {
+      const signatureCells = [...sourceRow.querySelectorAll('.signature-table tr')].flatMap(line => [...line.cells])
+      const spans = [[1, 2], [3, 3], [4, 4], [5, 6], [7, 7], [8, 8]]
+      row.height = 36
+      signatureCells.forEach((sourceCell, index) => {
+        const [startColumn, endColumn] = spans[index] || [index + 1, index + 1]
+        row.getCell(startColumn).value = sourceCell.textContent.trim()
+        if (endColumn > startColumn)
+          worksheet.mergeCells(rowNumber, startColumn, rowNumber, endColumn)
+        row.getCell(startColumn).alignment = { horizontal: 'center', vertical: 'middle', wrapText: true }
+        row.getCell(startColumn).font = {
+          name: 'Times New Roman', size: 11,
+          bold: sourceCell.querySelector('strong') !== null,
+          italic: sourceCell.querySelector('i') !== null,
+        }
+      })
+      return
+    }
+    const inheritedThrough = occupiedThrough.slice()
+    let column = 1
+    ;[...sourceRow.cells].forEach(sourceCell => {
+      while (column <= 8 && inheritedThrough[column - 1] >= rowNumber) column += 1
+      if (column > 8) return
+      const colSpan = Math.max(1, sourceCell.colSpan || 1)
+      const rowSpan = Math.max(1, sourceCell.rowSpan || 1)
+      const endColumn = Math.min(8, column + colSpan - 1)
+      const endRow = rowNumber + rowSpan - 1
+      const target = row.getCell(column)
+      const text = (sourceCell.innerText || sourceCell.textContent).trim()
+      const numericItemCell = sourceRow.classList.contains('voucher-items') && [5, 6, 7, 8].includes(column)
+      const numericTotalCell = sourceRow.classList.contains('total') && column === 8
+      target.value = (numericItemCell || numericTotalCell) && text
+        ? parseVoucherExportNumber(text)
+        : text
+      if (colSpan > 1 || rowSpan > 1)
+        worksheet.mergeCells(rowNumber, column, endRow, endColumn)
+      for (let covered = column; covered <= endColumn; covered += 1)
+        occupiedThrough[covered - 1] = Math.max(occupiedThrough[covered - 1], endRow)
+      column = endColumn + 1
+    })
+    row.eachCell({ includeEmpty: true }, cell => {
+      const isAmountWords = sourceRow.classList.contains('amount-words')
+      const cellText = String(cell.value ?? '')
+      const isLeftLabel = /^(Đơn vị:|Bộ phận:|Họ tên người|Địa chỉ:|Theo chứng từ:|Lý do |Nhập tại kho:|Xuất tại kho:|Cộng tiền hàng|Thuế suất|Tổng thanh toán)/i.test(cellText)
+      cell.font = {
+        name: 'Times New Roman', size: 11,
+        bold: sourceRow.classList.contains('table-head') || sourceRow.classList.contains('letters') || sourceRow.classList.contains('total') || sourceRow.classList.contains('title') || cellText.startsWith('Đơn vị:') || cellText.startsWith('Mẫu số'),
+        italic: isAmountWords || sourceRow.classList.contains('signatures'),
+      }
+      cell.alignment = {
+        vertical: 'middle',
+        horizontal: isLeftLabel || (sourceRow.classList.contains('voucher-items') && cell.col === 2)
+          ? 'left'
+          : sourceRow.classList.contains('signed-date') || (sourceRow.classList.contains('total') && cell.col === 8)
+            ? 'right'
+            : 'center',
+        wrapText: true,
+      }
+      if ([...sourceRow.classList].some(name => ['table-head', 'letters', 'voucher-items', 'total'].includes(name))) {
+        cell.border = {
+          top: { style: 'thin', color: { argb: 'FF777777' } },
+          bottom: { style: 'thin', color: { argb: 'FF777777' } },
+          left: { style: 'thin', color: { argb: 'FF777777' } },
+          right: { style: 'thin', color: { argb: 'FF777777' } },
+        }
+      }
+      if (typeof cell.value === 'number')
+        cell.numFmt = Number.isInteger(cell.value) ? '#,##0' : '#,##0.####'
+    })
+    if (sourceRow.classList.contains('voucher-items')) {
+      let wrappedLines = 1
+      row.eachCell(cell => {
+        const text = String(cell.value ?? '')
+        if (!text) return
+        const width = worksheet.columns[cell.col - 1]?.width || 10
+        const lines = text.split(/\r?\n/).reduce(
+          (count, part) => count + Math.max(1, Math.ceil(part.length / Math.max(6, width - 2))),
+          0
+        )
+        wrappedLines = Math.max(wrappedLines, lines)
+      })
+      row.height = Math.max(22, wrappedLines * 16 + 6)
+    }
+  })
+  worksheet.pageSetup.printArea = `A1:H${sourceRows.length}`
   const prefix = isIssue ? 'PX' : 'PN'
-  link.download = `${value('voucherNo') || `${prefix}-phieu-kho`}.xls`
+  const buffer = await workbook.xlsx.writeBuffer()
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(new Blob([buffer], {
+    type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  }))
+  link.download = `${value('voucherNo') || `${prefix}-phieu-kho`}.xlsx`
   link.click()
   setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  } catch (error) {
+    notify(`Không thể xuất Excel: ${error.message}`)
+  }
 })
 
 const voucherStoreKey = 'quanlykho-vouchers'
@@ -1904,6 +2055,57 @@ function readVouchers() {
   } catch {
     return []
   }
+}
+
+async function deleteDatabaseVoucher(type, voucherNo) {
+  if (currentUser?.role !== 'admin') return
+  if (!window.confirm(`Bạn có chắc muốn xóa phiếu ${voucherNo}?`)) return
+  const endpoint = type === 'in' ? 'inventory-receipts' : 'inventory-issues'
+  try {
+    const response = await fetch(
+      apiUrl(`/api/${endpoint}/${encodeURIComponent(voucherNo)}`),
+      { method: 'DELETE' }
+    )
+    const result = await readApiJson(response, 'xóa chứng từ')
+    if (!response.ok || !result.success)
+      throw new Error(result.error || 'Không thể xóa chứng từ.')
+    notify(result.message || `Đã xóa phiếu ${voucherNo}.`)
+    const query = document.querySelector('#voucherSearchInput').value.trim()
+    if (type === 'in') await searchDatabaseReceipts(query)
+    else await searchDatabaseIssues(query)
+    if (documentNumber().toLocaleUpperCase('vi') === voucherNo.toLocaleUpperCase('vi')) {
+      currentSavedId = null
+      voucherStatus.textContent = 'Chưa ghi'
+    }
+  } catch (error) {
+    notify(apiErrorMessage(error, 'Không thể xóa chứng từ.'))
+  }
+}
+
+function appendDatabaseVoucherResult(list, record, type, counterparty) {
+  const row = document.createElement('div')
+  row.className = 'voucher-search-row'
+  const openButton = document.createElement('button')
+  openButton.type = 'button'
+  openButton.className = 'voucher-search-open'
+  openButton.innerHTML = '<strong></strong><span></span><small></small>'
+  openButton.querySelector('strong').textContent = record.voucherNo
+  openButton.querySelector('span').textContent = record[counterparty] || (type === 'in' ? 'Nhà cung cấp' : 'Người nhận hàng')
+  openButton.querySelector('small').textContent = `TK: ${record.createdBy || 'Không rõ'}`
+  openButton.addEventListener('click', () =>
+    type === 'in' ? loadReceiptVoucher(record) : loadIssueVoucher(record)
+  )
+  row.append(openButton)
+  if (currentUser?.role === 'admin') {
+    const deleteButton = document.createElement('button')
+    deleteButton.type = 'button'
+    deleteButton.className = 'voucher-search-delete'
+    deleteButton.textContent = 'Xóa'
+    deleteButton.setAttribute('aria-label', `Xóa phiếu ${record.voucherNo}`)
+    deleteButton.addEventListener('click', () => deleteDatabaseVoucher(type, record.voucherNo))
+    row.append(deleteButton)
+  }
+  list.append(row)
 }
 
 function writeVouchers(records) {
@@ -2236,17 +2438,7 @@ async function searchDatabaseReceipts(query) {
       return
     }
     list.className = 'voucher-search-results'
-    records.forEach(record => {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.innerHTML = '<strong></strong><span></span><small></small>'
-      button.querySelector('strong').textContent = record.voucherNo
-      button.querySelector('span').textContent =
-        record.delivererName || 'Nhà cung cấp'
-      button.querySelector('small').textContent = record.status || 'Đã ghi'
-      button.addEventListener('click', () => loadReceiptVoucher(record))
-      list.append(button)
-    })
+    records.forEach(record => appendDatabaseVoucherResult(list, record, 'in', 'delivererName'))
   } catch (error) {
     list.textContent = apiErrorMessage(
       error,
@@ -2315,17 +2507,7 @@ async function searchDatabaseIssues(query) {
       return
     }
     list.className = 'voucher-search-results'
-    result.data.forEach(record => {
-      const button = document.createElement('button')
-      button.type = 'button'
-      button.innerHTML = '<strong></strong><span></span><small></small>'
-      button.querySelector('strong').textContent = record.voucherNo
-      button.querySelector('span').textContent =
-        record.receiverName || 'Người nhận hàng'
-      button.querySelector('small').textContent = record.status || 'Đã ghi'
-      button.addEventListener('click', () => loadIssueVoucher(record))
-      list.append(button)
-    })
+    result.data.forEach(record => appendDatabaseVoucherResult(list, record, 'out', 'receiverName'))
   } catch (error) {
     list.textContent = apiErrorMessage(
       error,

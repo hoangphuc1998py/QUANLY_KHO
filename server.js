@@ -17,7 +17,7 @@ app.use((req, res, next) => {
       }
     } catch {}
   }
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, DELETE, OPTIONS')
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type')
   if (req.method === 'OPTIONS') {
     res.sendStatus(204)
@@ -80,6 +80,7 @@ db.exec(`
     total_quantity REAL DEFAULT 0,
     total_amount REAL DEFAULT 0,
     status TEXT DEFAULT 'New',
+    created_by TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (delivery_person_id) REFERENCES delivery_people(id)
   );
@@ -127,6 +128,7 @@ db.exec(`
     total_quantity REAL DEFAULT 0,
     total_amount REAL DEFAULT 0,
     status TEXT DEFAULT 'New',
+    created_by TEXT,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
   );
 
@@ -627,6 +629,9 @@ app.get('/transfer.js', requireAdmin, (_req, res) => {
 app.get('/node_modules/xlsx/dist/xlsx.full.min.js', requireAdmin, (_req, res) =>
   res.sendFile(path.join(__dirname, 'node_modules', 'xlsx', 'dist', 'xlsx.full.min.js'))
 )
+app.get('/node_modules/exceljs/dist/exceljs.min.js', requireAdmin, (_req, res) =>
+  res.sendFile(path.join(__dirname, 'node_modules', 'exceljs', 'dist', 'exceljs.min.js'))
+)
 
 function ensureColumn(tableName, columnName, columnDefinition) {
   const columns = db.prepare(`PRAGMA table_info(${tableName})`).all()
@@ -640,6 +645,8 @@ function ensureColumn(tableName, columnName, columnDefinition) {
 // Keep databases created by earlier versions compatible with the new receipt fields.
 ensureColumn('inventory_receipts', 'delivery_person_id', 'INTEGER')
 ensureColumn('inventory_receipts', 'product_code', 'TEXT')
+ensureColumn('inventory_receipts', 'created_by', 'TEXT')
+ensureColumn('inventory_issues', 'created_by', 'TEXT')
 ensureColumn('inventory_receipt_details', 'color', 'TEXT')
 ensureColumn('inventory_issue_details', 'color', 'TEXT')
 
@@ -752,8 +759,8 @@ const insertReceipt = db.prepare(`
     warehouse_code, product_code, customs_declaration_no, customs_declaration_date,
     contract_no, contract_date, invoice_no, invoice_date, voucher_no, voucher_date,
     original_voucher_no, original_voucher_date, exchange_rate, currency, receipt_type,
-    item_type, is_self_supplied, total_quantity, total_amount, status
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    item_type, is_self_supplied, total_quantity, total_amount, status, created_by
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `)
 
 const insertReceiptDetail = db.prepare(`
@@ -770,13 +777,13 @@ const updateReceipt = db.prepare(`
     customs_declaration_date = ?, contract_no = ?, contract_date = ?, invoice_no = ?,
     invoice_date = ?, voucher_date = ?, original_voucher_no = ?, original_voucher_date = ?,
     exchange_rate = ?, currency = ?, receipt_type = ?, item_type = ?, is_self_supplied = ?,
-    total_quantity = ?, total_amount = ? WHERE voucher_no = ?
+    total_quantity = ?, total_amount = ?, created_by = ? WHERE voucher_no = ?
 `)
 const deleteReceiptDetails = db.prepare(
   'DELETE FROM inventory_receipt_details WHERE receipt_id = ?'
 )
 
-const createReceipt = db.transaction(body => {
+const createReceipt = db.transaction((body, createdBy) => {
   const deliveryPersonId = Number(body.deliveryPersonId) || null
   const deliveryPerson = deliveryPersonId ? db
     .prepare(
@@ -850,12 +857,12 @@ const createReceipt = db.transaction(body => {
   ]
   let receiptId
   if (existing) {
-    updateReceipt.run(...values, voucherNo)
+    updateReceipt.run(...values, createdBy, voucherNo)
     receiptId = existing.id
     deleteReceiptDetails.run(receiptId)
   } else {
     const receipt = insertReceipt.run(
-      ...values.slice(0, 13), voucherNo, ...values.slice(13), 'New'
+      ...values.slice(0, 13), voucherNo, ...values.slice(13), 'New', createdBy
     )
     receiptId = Number(receipt.lastInsertRowid)
   }
@@ -904,7 +911,7 @@ app.post('/api/inventory-receipts', (req, res) => {
         return
       }
     }
-    const receipt = createReceipt(body)
+    const receipt = createReceipt(body, req.adminSession.username)
     res.json({ success: true, message: 'Đã lưu phiếu nhập kho.', data: receipt })
   } catch (error) {
     res.status(422).json({ success: false, error: error.message })
@@ -936,6 +943,7 @@ app.get('/api/inventory-receipts', (req, res) => {
       r.original_voucher_date AS originalVoucherDate,
       r.exchange_rate AS exchangeRate, r.currency, r.receipt_type AS receiptType,
       r.item_type AS itemType, r.is_self_supplied AS isSelfSupplied, r.status,
+      r.created_by AS createdBy,
       d.item_code AS itemCode, d.item_name AS itemName,
       d.ecus_item_code AS ecusItemCode, d.warehouse_code AS detailWarehouseCode,
       d.debit_account AS debitAccount, d.credit_account AS creditAccount,
@@ -943,9 +951,10 @@ app.get('/api/inventory-receipts', (req, res) => {
       COALESCE(NULLIF(d.amount, 0), d.quantity * d.unit_price, 0) AS amount
       FROM inventory_receipts r
     LEFT JOIN inventory_receipt_details d ON d.receipt_id = r.id ${warehouseJoin}
-    WHERE r.voucher_no LIKE ? ESCAPE '\\' COLLATE NOCASE ${warehouseVisibility}
+    WHERE (r.voucher_no LIKE ? ESCAPE '\\' COLLATE NOCASE
+      OR r.created_by LIKE ? ESCAPE '\\' COLLATE NOCASE) ${warehouseVisibility}
     ORDER BY r.voucher_no, d.line_number
-    `).all(...warehouseCodes, `%${escaped}%`)
+    `).all(...warehouseCodes, `%${escaped}%`, `%${escaped}%`)
   const receipts = [...new Map(rows.map(row => [row.id, row])).values()].map(row => ({
     ...row,
     items: rows.filter(detail => detail.id === row.id && detail.itemCode).map(detail => ({
@@ -976,7 +985,13 @@ catch (error) {
 }
 })
 
-const saveIssue = db.transaction(body => {
+app.delete('/api/inventory-receipts/:voucherNo', requireAdminRole, (req, res) => {
+  const result = db.prepare('DELETE FROM inventory_receipts WHERE voucher_no = ? COLLATE NOCASE').run(req.params.voucherNo)
+  if (!result.changes) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu nhập.' })
+  res.json({ success: true, message: 'Đã xóa phiếu nhập.' })
+})
+
+const saveIssue = db.transaction((body, createdBy) => {
   const voucherNo = requireText(body.voucherNo, 'Số chứng từ')
   const voucherDate = parseOptionalDate(body.voucherDate, 'Ngày chứng từ', true)
   const exchangeRate = parseNumber(body.exchangeRate, 'Tỷ giá', 1)
@@ -1031,11 +1046,11 @@ const saveIssue = db.transaction(body => {
   const existing = db.prepare('SELECT id FROM inventory_issues WHERE voucher_no = ? COLLATE NOCASE').get(voucherNo)
   let issueId
   if (existing) {
-    db.prepare(`UPDATE inventory_issues SET receiver_name=?, address=?, transporter_name=?, description=?, warehouse_code=?, customs_declaration_no=?, customs_declaration_date=?, contract_no=?, contract_date=?, invoice_no=?, invoice_date=?, voucher_date=?, original_voucher_no=?, original_voucher_date=?, exchange_rate=?, currency=?, issue_type=?, item_type=?, is_self_supplied=?, total_quantity=?, total_amount=? WHERE voucher_no=?`).run(...fields, voucherNo)
+    db.prepare(`UPDATE inventory_issues SET receiver_name=?, address=?, transporter_name=?, description=?, warehouse_code=?, customs_declaration_no=?, customs_declaration_date=?, contract_no=?, contract_date=?, invoice_no=?, invoice_date=?, voucher_date=?, original_voucher_no=?, original_voucher_date=?, exchange_rate=?, currency=?, issue_type=?, item_type=?, is_self_supplied=?, total_quantity=?, total_amount=?, created_by=? WHERE voucher_no=?`).run(...fields, createdBy, voucherNo)
     issueId = existing.id
     db.prepare('DELETE FROM inventory_issue_details WHERE issue_id=?').run(issueId)
   } else {
-    const result = db.prepare(`INSERT INTO inventory_issues(receiver_name,address,transporter_name,description,warehouse_code,customs_declaration_no,customs_declaration_date,contract_no,contract_date,invoice_no,invoice_date,voucher_no,voucher_date,original_voucher_no,original_voucher_date,exchange_rate,currency,issue_type,item_type,is_self_supplied,total_quantity,total_amount,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...fields.slice(0, 11), voucherNo, ...fields.slice(11), 'New')
+    const result = db.prepare(`INSERT INTO inventory_issues(receiver_name,address,transporter_name,description,warehouse_code,customs_declaration_no,customs_declaration_date,contract_no,contract_date,invoice_no,invoice_date,voucher_no,voucher_date,original_voucher_no,original_voucher_date,exchange_rate,currency,issue_type,item_type,is_self_supplied,total_quantity,total_amount,status,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(...fields.slice(0, 11), voucherNo, ...fields.slice(11), 'New', createdBy)
     issueId = Number(result.lastInsertRowid)
   }
   const insert = db.prepare('INSERT INTO inventory_issue_details(issue_id,line_number,item_code,item_name,ecus_item_code,warehouse_code,debit_account,credit_account,unit,color,quantity,unit_price,amount) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -1057,7 +1072,7 @@ app.post('/api/inventory-issues', (req, res) => {
         return
       }
     }
-    res.json({ success: true, data: saveIssue(body) })
+    res.json({ success: true, data: saveIssue(body, req.adminSession.username) })
   } catch (error) {
     res.status(422).json({ success: false, error: error.message })
   }
@@ -1075,7 +1090,7 @@ app.get('/api/inventory-issues', (req, res) => {
     ? ''
     : `AND ${warehouseMatch}`
     const warehouseVisibility = isAdmin ? '' : 'AND d.issue_id IS NOT NULL'
-    const rows = db.prepare(`SELECT i.id,i.voucher_no AS voucherNo,i.voucher_date AS voucherDate,i.receiver_name AS receiverName,i.address,i.transporter_name AS transporterName,i.description,i.warehouse_code AS warehouseCode,i.customs_declaration_no AS customsDeclarationNo,i.customs_declaration_date AS customsDeclarationDate,i.contract_no AS contractNo,i.contract_date AS contractDate,i.invoice_no AS invoiceNo,i.invoice_date AS invoiceDate,i.original_voucher_no AS originalVoucherNo,i.original_voucher_date AS originalVoucherDate,i.exchange_rate AS exchangeRate,i.currency,i.issue_type AS receiptType,i.item_type AS itemType,i.is_self_supplied AS isSelfSupplied,i.status,d.item_code AS itemCode,d.item_name AS itemName,d.ecus_item_code AS ecusItemCode,d.warehouse_code AS detailWarehouseCode,d.debit_account AS debitAccount,d.credit_account AS creditAccount,d.unit,d.color,d.quantity,d.unit_price AS unitPrice,COALESCE(NULLIF(d.amount,0),d.quantity*d.unit_price,0) AS amount FROM inventory_issues i LEFT JOIN inventory_issue_details d ON d.issue_id=i.id ${warehouseJoin} WHERE i.voucher_no LIKE ? ESCAPE '\\' COLLATE NOCASE ${warehouseVisibility} ORDER BY i.voucher_no,d.line_number`).all(...warehouseCodes, `%${query}%`)
+    const rows = db.prepare(`SELECT i.id,i.voucher_no AS voucherNo,i.voucher_date AS voucherDate,i.receiver_name AS receiverName,i.address,i.transporter_name AS transporterName,i.description,i.warehouse_code AS warehouseCode,i.customs_declaration_no AS customsDeclarationNo,i.customs_declaration_date AS customsDeclarationDate,i.contract_no AS contractNo,i.contract_date AS contractDate,i.invoice_no AS invoiceNo,i.invoice_date AS invoiceDate,i.original_voucher_no AS originalVoucherNo,i.original_voucher_date AS originalVoucherDate,i.exchange_rate AS exchangeRate,i.currency,i.issue_type AS receiptType,i.item_type AS itemType,i.is_self_supplied AS isSelfSupplied,i.status,i.created_by AS createdBy,d.item_code AS itemCode,d.item_name AS itemName,d.ecus_item_code AS ecusItemCode,d.warehouse_code AS detailWarehouseCode,d.debit_account AS debitAccount,d.credit_account AS creditAccount,d.unit,d.color,d.quantity,d.unit_price AS unitPrice,COALESCE(NULLIF(d.amount,0),d.quantity*d.unit_price,0) AS amount FROM inventory_issues i LEFT JOIN inventory_issue_details d ON d.issue_id=i.id ${warehouseJoin} WHERE (i.voucher_no LIKE ? ESCAPE '\\' COLLATE NOCASE OR i.created_by LIKE ? ESCAPE '\\' COLLATE NOCASE) ${warehouseVisibility} ORDER BY i.voucher_no,d.line_number`).all(...warehouseCodes, `%${query}%`, `%${query}%`)
     const records = [...new Map(rows.map(row => [row.id,row])).values()].map(row => ({
       ...row,
       items: rows.filter(detail => detail.id === row.id && detail.itemCode).map(detail => ({ itemCode:detail.itemCode,itemName:detail.itemName,ecusItemCode:detail.ecusItemCode,warehouseCode:detail.detailWarehouseCode,debitAccount:detail.debitAccount,creditAccount:detail.creditAccount,unit:detail.unit,color:detail.color,quantity:detail.quantity,unitPrice:detail.unitPrice,amount:detail.amount })),
@@ -1086,6 +1101,12 @@ app.get('/api/inventory-issues', (req, res) => {
   catch (error) {
     res.status(422).json({ success: false, error: error.message })
   }
+})
+
+app.delete('/api/inventory-issues/:voucherNo', requireAdminRole, (req, res) => {
+  const result = db.prepare('DELETE FROM inventory_issues WHERE voucher_no = ? COLLATE NOCASE').run(req.params.voucherNo)
+  if (!result.changes) return res.status(404).json({ success: false, error: 'Không tìm thấy phiếu xuất.' })
+  res.json({ success: true, message: 'Đã xóa phiếu xuất.' })
 })
 
 app.get('/api/warehouse-transfers/warehouses', (req, res) => {
@@ -1611,7 +1632,9 @@ app.post('/api/inventory-vouchers/split', (req, res) => {
         const suffix = Number(voucherNo.slice(2)) + 1
         nextNumber = `${type === 'out' ? 'PX' : 'PN'}${String(suffix).padStart(5, '0')}`
         const voucher = { ...body.voucher, voucherNo, items }
-        const saved = type === 'out' ? saveIssue(voucher) : createReceipt(voucher)
+        const saved = type === 'out'
+          ? saveIssue(voucher, req.adminSession.username)
+          : createReceipt(voucher, req.adminSession.username)
         created.push({ voucherNo: saved.voucherNo, itemCode })
       }
       return created

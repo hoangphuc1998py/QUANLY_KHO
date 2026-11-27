@@ -2243,9 +2243,15 @@ th:nth-child(9) {
   overflow: auto;
   margin-top: 12px;
 }
-.voucher-search-results > button {
+.voucher-search-row {
+  display: flex;
+  gap: 6px;
+}
+.voucher-search-results .voucher-search-open {
   display: grid;
-  grid-template-columns: 105px minmax(0, 1fr) auto;
+  flex: 1;
+  min-width: 0;
+  grid-template-columns: 105px minmax(0, 1fr) minmax(72px, auto);
   align-items: center;
   gap: 10px;
   padding: 10px;
@@ -2256,7 +2262,7 @@ th:nth-child(9) {
   text-align: left;
   cursor: pointer;
 }
-.voucher-search-results > button:hover {
+.voucher-search-results .voucher-search-open:hover {
   border-color: #9eb8e8;
   background: #f8fbff;
 }
@@ -2265,6 +2271,17 @@ th:nth-child(9) {
 }
 .voucher-search-results small {
   color: #64748b;
+}
+.voucher-search-results .voucher-search-delete {
+  border: 1px solid #f1b8b8;
+  border-radius: 7px;
+  padding: 0 10px;
+  background: #fff;
+  color: #b42318;
+  cursor: pointer;
+}
+.voucher-search-results .voucher-search-delete:hover {
+  background: #fff5f5;
 }
 .voucher-search-results.empty {
   padding: 18px;
